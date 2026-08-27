@@ -9,6 +9,7 @@ import math
 import operator
 import random
 import time
+import traceback
 from pathlib import Path
 from typing import Dict, Tuple, List
 
@@ -268,6 +269,29 @@ print(" GP framework configured with primitives and operators")
 
 # ───────────── Evaluate fitness via backtesting.py ───────────────────────────
 
+_MAX_LOGGED_EVAL_ERRORS = 10
+_eval_error_counts: Dict[str, int] = {}
+
+def _report_evaluation_error(exc: Exception) -> None:
+    """Log a fitness-evaluation failure without flooding the console.
+
+    The first few occurrences of each error type get a full traceback; after
+    that only the running count is reported.
+    """
+    key = type(exc).__name__
+    count = _eval_error_counts.get(key, 0) + 1
+    _eval_error_counts[key] = count
+
+    if count <= _MAX_LOGGED_EVAL_ERRORS:
+        print(f" Evaluation failed ({key}: {exc}) — penalising individual")
+        traceback.print_exc()
+    elif count % 1000 == 0:
+        print(f" Evaluation failures so far — {key}: {count}")
+
+def evaluation_error_summary() -> Dict[str, int]:
+    """Failure counts per exception type across all fitness evaluations."""
+    return dict(_eval_error_counts)
+
 def evaluate_individual(individual, df_train: pd.DataFrame) -> Tuple[float]:
     """Run backtest on TRAIN slice and return exp(‑return) + penalty if needed."""
     global _evaluation_count, _current_generation, _start_time
@@ -311,7 +335,10 @@ def evaluate_individual(individual, df_train: pd.DataFrame) -> Tuple[float]:
         fitness = math.exp(-total_return)
         return (fitness,)
     except Exception as e:
-        # Return high penalty for any error
+        # An individual that cannot be evaluated gets the penalty fitness, but
+        # the failure is reported: a bug in the primitives or the data would
+        # otherwise look like a population of merely unprofitable strategies.
+        _report_evaluation_error(e)
         return (1e6,)
 
 def limit_tree(individual):
@@ -524,6 +551,11 @@ def main():
     print(f" Generations: {N_GEN}")
     print(f" Best individual: Tree #{idx_best+1} from Hall of Fame")
     print(f" Total evaluations: {_evaluation_count:,}")
+    
+    errors = evaluation_error_summary()
+    if errors:
+        total_errors = sum(errors.values())
+        print(f" Failed evaluations: {total_errors:,} (penalised) — {errors}")
     
     total_time = time.time() - _start_time if _start_time else 0
     print(f"  Total runtime: {total_time:.1f} seconds ({total_time/60:.1f} minutes)")

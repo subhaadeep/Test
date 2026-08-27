@@ -12,6 +12,7 @@ This module provides tools to:
 import math
 import operator
 import pickle
+import traceback
 import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -34,7 +35,10 @@ from gp_strategy_progress import (
 # Override the initial cash amount
 #INITIAL_CASH = 1000000
 
-warnings.filterwarnings('ignore')
+# Only silence the noisy third-party deprecation chatter; hiding *every*
+# warning also hides pandas/backtesting warnings about bad data.
+warnings.filterwarnings('ignore', category=DeprecationWarning)
+warnings.filterwarnings('ignore', category=FutureWarning)
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 1. Model Loading and Management
@@ -50,7 +54,12 @@ class GPModelManager:
         self.loaded_at = None
         
     def load_model(self) -> bool:
-        """Load the trained GP model from disk."""
+        """Load the trained GP model from disk.
+
+        Returns False only when the model file is missing. Any other failure
+        (corrupt file, incompatible primitive set, …) is raised so the caller
+        cannot keep trading with an unusable model.
+        """
         try:
             print(f"Loading GP model from {self.model_path}...")
             with open(self.model_path, "rb") as f:
@@ -70,10 +79,15 @@ class GPModelManager:
         except FileNotFoundError:
             print(f"Model file not found: {self.model_path}")
             print("Run the training script first to generate the model")
+            self.model = None
+            self.compiled_func = None
             return False
         except Exception as e:
-            print(f"Error loading model: {e}")
-            return False
+            self.model = None
+            self.compiled_func = None
+            raise RuntimeError(
+                f"Could not load GP model from {self.model_path}: {e}"
+            ) from e
     
     def save_model(self, individual, filename: str = None):
         """Save a GP individual to disk."""
@@ -150,71 +164,71 @@ class LiveGPStrategy(Strategy):
         print(f"Initial position: {qty:,} units")
         
     def next(self):
-        """Execute trading logic for each time step."""
-        try:
-            # Build current market data
-            market_data = {}
-            for name in ARG_NAMES:
-                if name in self.data.df.columns:
-                    market_data[name] = float(self.data.df[name].iloc[-1])
-                else:
-                    # Handle USDJPY special case
-                    alt_name = name.replace("USDJPY_", "")
-                    if alt_name in self.data.df.columns:
-                        market_data[name] = float(self.data.df[alt_name].iloc[-1])
-                    else:
-                        raise RuntimeError(f"Column {name} not found")
-            
-            # Get signal from GP model
-            desired_pct = self.model_manager.get_signal(market_data)
-            
-            # Store signal history
-            self.signal_history.append({
-                'timestamp': self.data.index[-1],
-                'signal': desired_pct,
-                'price': self.data.Close[-1]
-            })
-            
-            # Check if we need to trade (dead-band filter)
-            if abs(desired_pct - self.current_pct) <= NO_TRADE_BAND:
-                return
-            
-            # Calculate position size
-            broker = self._broker
-            equity_now = getattr(broker, "equity", getattr(broker, "_equity"))
-            price_now = self.data.Close[-1]
-            target_units = pct_to_units(desired_pct, equity_now, price_now)
-            delta = target_units - self.position.size
-            order_size = round_grid(delta)
-            
-            if order_size == 0:
-                return
-            
-            # Execute trade
-            if order_size > 0:
-                self.buy(size=order_size)
-                action = "BUY"
+        """Execute trading logic for each time step.
+
+        Errors are deliberately not caught here: silently skipping a bar
+        produces backtest results that look valid but were computed from a
+        strategy that was not actually trading.
+        """
+        # Build current market data
+        market_data = {}
+        for name in ARG_NAMES:
+            if name in self.data.df.columns:
+                market_data[name] = float(self.data.df[name].iloc[-1])
             else:
-                self.sell(size=-order_size)
-                action = "SELL"
-            
-            # Log trade
-            trade_info = {
-                'timestamp': self.data.index[-1],
-                'action': action,
-                'size': abs(order_size),
-                'price': price_now,
-                'signal': desired_pct,
-                'old_pct': self.current_pct,
-                'equity': equity_now
-            }
-            self.trade_log.append(trade_info)
-            
-            self.current_pct = desired_pct
-            
-        except Exception as e:
-            print(f"Error in trading step: {e}")
-            # Continue without trading on error
+                # Handle USDJPY special case
+                alt_name = name.replace("USDJPY_", "")
+                if alt_name in self.data.df.columns:
+                    market_data[name] = float(self.data.df[alt_name].iloc[-1])
+                else:
+                    raise RuntimeError(f"Column {name} not found")
+
+        # Get signal from GP model
+        desired_pct = self.model_manager.get_signal(market_data)
+
+        # Store signal history
+        self.signal_history.append({
+            'timestamp': self.data.index[-1],
+            'signal': desired_pct,
+            'price': self.data.Close[-1]
+        })
+
+        # Check if we need to trade (dead-band filter)
+        if abs(desired_pct - self.current_pct) <= NO_TRADE_BAND:
+            return
+
+        # Calculate position size
+        broker = self._broker
+        equity_now = getattr(broker, "equity", getattr(broker, "_equity"))
+        price_now = self.data.Close[-1]
+        target_units = pct_to_units(desired_pct, equity_now, price_now)
+        delta = target_units - self.position.size
+        order_size = round_grid(delta)
+
+        if order_size == 0:
+            return
+
+        # Execute trade
+        if order_size > 0:
+            self.buy(size=order_size)
+            action = "BUY"
+        else:
+            self.sell(size=-order_size)
+            action = "SELL"
+
+        # Log trade
+        trade_info = {
+            'timestamp': self.data.index[-1],
+            'action': action,
+            'size': abs(order_size),
+            'price': price_now,
+            'signal': desired_pct,
+            'old_pct': self.current_pct,
+            'equity': equity_now
+        }
+        self.trade_log.append(trade_info)
+
+        self.current_pct = desired_pct
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 3. Signal Generation and Analysis
@@ -223,8 +237,15 @@ class LiveGPStrategy(Strategy):
 def generate_signals_for_period(model_manager: GPModelManager, 
                               data: pd.DataFrame, 
                               start_date: str = None, 
-                              end_date: str = None) -> pd.DataFrame:
-    """Generate trading signals for a specific period."""
+                              end_date: str = None,
+                              skip_failed_bars: bool = False) -> pd.DataFrame:
+    """Generate trading signals for a specific period.
+
+    A bar whose signal cannot be computed is an error, not a flat position, so
+    by default the failure is raised. Pass skip_failed_bars=True to drop those
+    bars instead; the returned frame then has fewer rows than the input and the
+    dropped timestamps are reported.
+    """
     
     print(f"Generating signals for period {start_date} to {end_date}...")
     
@@ -234,8 +255,20 @@ def generate_signals_for_period(model_manager: GPModelManager,
     else:
         period_data = data.copy()
     
+    missing_cols = [
+        name for name in ARG_NAMES
+        if name not in period_data.columns
+        and name.replace("USDJPY_", "") not in period_data.columns
+    ]
+    if missing_cols:
+        raise KeyError(
+            f"Data is missing the model inputs {missing_cols}; "
+            "signals cannot be generated from it."
+        )
+
     signals = []
-    
+    failed = []
+
     for idx, row in period_data.iterrows():
         try:
             # Build market data dictionary
@@ -245,11 +278,7 @@ def generate_signals_for_period(model_manager: GPModelManager,
                     market_data[arg_name] = float(row[arg_name])
                 else:
                     # Handle USDJPY special case
-                    alt_name = arg_name.replace("USDJPY_", "")
-                    if alt_name in row.index:
-                        market_data[arg_name] = float(row[alt_name])
-                    else:
-                        market_data[arg_name] = 0.0  # Default value
+                    market_data[arg_name] = float(row[arg_name.replace("USDJPY_", "")])
             
             # Get signal
             signal = model_manager.get_signal(market_data)
@@ -261,15 +290,15 @@ def generate_signals_for_period(model_manager: GPModelManager,
             })
             
         except Exception as e:
+            if not skip_failed_bars:
+                raise RuntimeError(f"Could not generate signal for {idx}: {e}") from e
             print(f"Error generating signal for {idx}: {e}")
-            signals.append({
-                'timestamp': idx,
-                'signal': 0.0,
-                'usdjpy_close': row.get('USDJPY_Close', row.get('Close', 0))
-            })
+            failed.append(idx)
     
     signals_df = pd.DataFrame(signals).set_index('timestamp')
     print(f"Generated {len(signals_df)} signals")
+    if failed:
+        print(f"Skipped {len(failed)} bars whose signal failed, e.g. {failed[:5]}")
     
     return signals_df
 
@@ -343,21 +372,36 @@ def walk_forward_analysis(data_dir: Path,
             print(f"Return: {stats['Return [%]']:.2f}%, Sharpe: {stats['Sharpe Ratio']:.3f}")
             
         except Exception as e:
+            # A failed window is unknown, not flat: reporting zeros here would
+            # silently drag the aggregate statistics towards "no edge".
+            traceback.print_exc()
             print(f"Error in window: {e}")
             results.append({
                 'start_date': window_start,
                 'end_date': window_end,
-                'return_pct': 0.0,
-                'sharpe_ratio': 0.0,
-                'max_drawdown': 0.0,
-                'num_trades': 0,
-                'win_rate': 0.0,
-                'final_equity': INITIAL_CASH
+                'return_pct': np.nan,
+                'sharpe_ratio': np.nan,
+                'max_drawdown': np.nan,
+                'num_trades': np.nan,
+                'win_rate': np.nan,
+                'final_equity': np.nan,
+                'error': str(e)
             })
         
         current_date += timedelta(days=step_months*30)
     
     results_df = pd.DataFrame(results)
+
+    if results_df.empty:
+        raise RuntimeError("Walk-forward analysis produced no windows; check the data range.")
+
+    n_failed = int(results_df.get('error', pd.Series(dtype=object)).notna().sum())
+    if n_failed == len(results_df):
+        raise RuntimeError(
+            f"All {n_failed} walk-forward windows failed; see the tracebacks above."
+        )
+    if n_failed:
+        print(f"WARNING: {n_failed}/{len(results_df)} windows failed and are NaN in the results.")
     
     # Save results
     results_df.to_csv("walk_forward_results.csv", index=False)
@@ -392,7 +436,11 @@ class ProductionTradingBot:
         return True
     
     def process_market_data(self, market_data: Dict[str, float]) -> Dict:
-        """Process new market data and generate trading decision."""
+        """Process new market data and generate trading decision.
+
+        On failure the returned dict carries an 'error' key and no trade is
+        made; callers must check it instead of assuming a flat signal.
+        """
         
         try:
             # Get signal from GP model
@@ -440,9 +488,10 @@ class ProductionTradingBot:
             }
             
         except Exception as e:
+            traceback.print_exc()
             print(f"Error processing market data: {e}")
             return {
-                'signal': 0.0,
+                'signal': None,
                 'position_change': 0.0,
                 'current_position': self.position,
                 'should_trade': False,
@@ -525,6 +574,9 @@ def backtest_saved_model(
             print("\nPlotting…", flush=True)
             bt.plot()
         except Exception as e:
+            # Plotting is cosmetic, so keep the (already computed) stats — but
+            # show why it failed instead of just the message.
+            traceback.print_exc()
             print(f"Could not plot: {e}")
 
     return stats
@@ -552,6 +604,11 @@ def demo_live_trading():
         
         # Process market data
         decision = bot.process_market_data(market_data)
+        
+        if 'error' in decision:
+            raise RuntimeError(
+                f"Trading bot failed on step {i+1}: {decision['error']}"
+            )
         
         print(f"Step {i+1}: Signal={decision['signal']:.2f}, "
               f"Position={decision['current_position']:.0f}, "

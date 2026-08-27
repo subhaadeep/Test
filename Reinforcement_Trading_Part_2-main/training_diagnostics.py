@@ -229,6 +229,7 @@ def _feature_quality(feat: pd.DataFrame, feature_cols: list[str]) -> pd.DataFram
         has_scipy = True
     except ImportError:
         has_scipy = False
+        print("  scipy is not installed — feature/return correlations will be NaN.")
 
     # 1-bar ahead return (the most granular predictive target).
     fut_ret = feat["Close"].pct_change().shift(-1)
@@ -369,8 +370,9 @@ def run_diagnostics(models_dir: str = "models", reveal_test: bool = False) -> No
         vecnorm_path = resolve_project_path(run_info[vp_key], base_dir=models_path.parent)
         if mp_key == "best_model_path":
             print("  Evaluating best (eligible) walk-forward checkpoint.")
-    except (FileNotFoundError, KeyError):
+    except (FileNotFoundError, KeyError) as exc:
         # Fallback for older runs before run_info.json existed.
+        print(f"  Could not read run_info.json ({exc!r}); falling back to legacy model paths.")
         best_model_path = models_path / "best_model" / "best_model.zip"
         legacy_model_path = models_path / "ppo_xauusd_seed_42.zip"
         if best_model_path.exists():
