@@ -1,0 +1,8 @@
+[run]
+source = .
+omit =
+    tests/*
+    notebooks/*
+
+[report]
+show_missing = True

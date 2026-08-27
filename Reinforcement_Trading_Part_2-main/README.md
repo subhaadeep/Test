@@ -61,6 +61,19 @@ Or open:
 notebooks/XAUUSD_RL_Pipeline_Demo.ipynb
 ```
 
+## Tests
+
+Unit tests cover the pure-logic modules (config, data loading/splitting, features,
+leakage guardrail, metrics, baseline policies, artifact resolution, diagnostics).
+They use synthetic data only — no CSV, no trained model, no GPU — and need just
+`pandas`, `numpy`, `scipy` plus pytest:
+
+```bash
+pip install -r requirements-dev.txt
+pytest                                    # from this directory
+pytest --cov=. --cov-report=term-missing  # with coverage
+```
+
 ## Important defaults
 
 - `SOURCE_TZ = Europe/Helsinki`, because many brokers label server time as EET/EEST.
@@ -90,3 +103,4 @@ notebooks/XAUUSD_RL_Pipeline_Demo.ipynb
 - `run_pipeline.py`: one-command pre-test pipeline with validation-only outputs.
 - `final_holdout_eval.py`: explicit one-time holdout evaluation entry point.
 - `notebooks/XAUUSD_RL_Pipeline_Demo.ipynb`: guided notebook.
+- `tests/`: pytest unit tests for the modules above.
