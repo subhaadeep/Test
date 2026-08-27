@@ -6,35 +6,13 @@ from stable_baselines3 import PPO
 from stable_baselines3.common.vec_env import DummyVecEnv
 from stable_baselines3.common.callbacks import CheckpointCallback
 
+from env_setup import chronological_split, make_vec_env, run_episode
 from indicators import load_and_preprocess_data
-from trading_env import ForexTradingEnv
 
 
 def evaluate_model(model: PPO, eval_env: DummyVecEnv, deterministic: bool = True):
-    obs = eval_env.reset()
-    equity_curve = []
-
-    while True:
-        action, _ = model.predict(obs, deterministic=deterministic)
-        step_out = eval_env.step(action)
-
-        if len(step_out) == 4:
-            obs, rewards, dones, infos = step_out
-            done = bool(dones[0])
-        else:
-            obs, rewards, terminated, truncated, infos = step_out
-            done = bool(terminated[0] or truncated[0])
-
-        info = infos[0] if isinstance(infos, (list, tuple)) else infos
-        # use equity from info (state *before* DummyVecEnv reset)
-        eq = info.get("equity_usd", eval_env.get_attr("equity_usd")[0])
-        equity_curve.append(eq)
-
-        if done:
-            break
-
-    final_equity = float(equity_curve[-1])
-    return equity_curve, final_equity
+    equity_curve, _trades = run_episode(model, eval_env, deterministic=deterministic)
+    return equity_curve, float(equity_curve[-1])
 
 
 
@@ -44,9 +22,7 @@ def main():
     df, feature_cols = load_and_preprocess_data(file_path)
 
     # Time split 80/20
-    split_idx = int(len(df) * 0.8)
-    train_df = df.iloc[:split_idx].copy()
-    test_df = df.iloc[split_idx:].copy()
+    train_df, test_df = chronological_split(df, train_frac=0.8)
 
     print("Training bars:", len(train_df))
     print("Testing bars :", len(test_df))
@@ -56,67 +32,17 @@ def main():
     TP_OPTS = [5, 10, 15, 25, 30, 60, 90, 120]
     WIN = 30
 
+    env_kwargs = dict(window_size=WIN, sl_options=SL_OPTS, tp_options=TP_OPTS)
+
     # Train env: random starts to reduce memorization
-    def make_train_env():
-        return ForexTradingEnv(
-            df=train_df,
-            window_size=WIN,
-            sl_options=SL_OPTS,
-            tp_options=TP_OPTS,
-            spread_pips=1.0,
-            commission_pips=0.0,
-            max_slippage_pips=0.2,
-            random_start=True,
-            min_episode_steps=1000,
-            episode_max_steps=2000,
-            feature_columns=feature_cols,
-            hold_reward_weight=0.0,#0.05
-            open_penalty_pips=0.0,      # 0.5 half a pip per open
-            time_penalty_pips=0.0,     # 0.02 pips per bar in trade
-            unrealized_delta_weight=0.0
-        )
-
-    # Train-eval env: deterministic start, NO random starts (so curve is stable/reproducible)
-    def make_train_eval_env():
-        return ForexTradingEnv(
-            df=train_df,
-            window_size=WIN,
-            sl_options=SL_OPTS,
-            tp_options=TP_OPTS,
-            spread_pips=1.0,
-            commission_pips=0.0,
-            max_slippage_pips=0.2,
-            random_start=False,
-            episode_max_steps=None,
-            feature_columns=feature_cols,
-            hold_reward_weight=0.00,
-            open_penalty_pips=0.0,      # half a pip per open
-            time_penalty_pips=0.0,     # 0.02 pips per bar in trade
-            unrealized_delta_weight=0.0
-        )
-
-    # Test-eval env: deterministic
-    def make_test_eval_env():
-        return ForexTradingEnv(
-            df=test_df,
-            window_size=WIN,
-            sl_options=SL_OPTS,
-            tp_options=TP_OPTS,
-            spread_pips=1.0,
-            commission_pips=0.0,
-            max_slippage_pips=0.2,
-            random_start=False,
-            episode_max_steps=None,
-            feature_columns=feature_cols,
-            hold_reward_weight=0.00,
-            open_penalty_pips=0.0,      # half a pip per open
-            time_penalty_pips=0.00,     # 0.02 pips per bar in trade
-            unrealized_delta_weight=0.0
-        )
-
-    train_vec_env = DummyVecEnv([make_train_env])
-    train_eval_env = DummyVecEnv([make_train_eval_env])
-    test_eval_env = DummyVecEnv([make_test_eval_env])
+    train_vec_env = make_vec_env(
+        train_df, feature_cols,
+        random_start=True, min_episode_steps=1000, episode_max_steps=2000,
+        **env_kwargs,
+    )
+    # Eval envs: deterministic start (so curves are stable/reproducible)
+    train_eval_env = make_vec_env(train_df, feature_cols, **env_kwargs)
+    test_eval_env = make_vec_env(test_df, feature_cols, **env_kwargs)
 
     # ---- Model ----
     model = PPO(

@@ -18,25 +18,14 @@ import pandas as pd
 from backtesting import Backtest, Strategy
 from deap import base, creator, gp, tools, algorithms
 
+from fx_data import ARG_NAMES, load_all_pairs, split_dataset
+
 # Global random seed for reproducibility
 RNG_SEED = 42
 random.seed(RNG_SEED)
 np.random.seed(RNG_SEED)
 
-# FX symbols to use
-PAIRS = ["EURUSD", "GBPUSD", "AUDUSD", "USDJPY"]
-# Canonical input order used everywhere (16 names)
-ARG_NAMES = [f"{p}_{f}" for p in PAIRS for f in ("Open", "High", "Low", "Close")]
-
 DATA_DIR = Path(".")  # directory containing the CSVs (adjust!)
-
-# Training / validation / test periods (UTC)
-TRAIN_START = "2022-07-05 00:00:00"
-TRAIN_END   = "2024-01-01 23:55:00"
-VAL_START   = "2024-01-02 00:00:00"
-VAL_END     = "2024-07-04 23:55:00"
-TEST_START  = "2024-07-05 00:00:00"
-TEST_END    = "2025-07-05 23:55:00"
 
 # GP hyper‑parameters (paper values)
 POP_SIZE = 7500 # population size # (75k as per the reference paper, but can be adjusted for performance)
@@ -56,93 +45,6 @@ NO_TRADE_BAND  = 10        # ±10 pp dead‑band
 _evaluation_count = 0
 _current_generation = 0
 _start_time = None
-
-# ─────────────────────────────────────────────────────────────────────────────
-# 1. Data handling
-# ─────────────────────────────────────────────────────────────────────────────
-def _detect_datetime_column(df: pd.DataFrame) -> str:
-    """Return the name of the first column that *looks* like a datetime column."""
-    for col in df.columns:
-        low = col.lower().replace(" ", "")
-        if low in {"date", "datetime", "time", "timestamp", "gmttime"}:
-            return col
-    raise ValueError("No datetime column found. Expected one of Date / Datetime / Gmt time …")
-
-def load_pair_csv(symbol: str, path: Path, freq: str = "5min") -> pd.DataFrame:
-    """Load a CSV that has *any* datetime column name (Date, Gmt time, …) and
-    resample it to *freq*.  The loader keeps only OHLC columns and renames them
-    to <SYMBOL>_<FIELD> so later merging is unambiguous.
-    """
-    print(f"📈 Loading {symbol} data from {path.name}...")
-    df = pd.read_csv(path)
-
-    # 1) Identify & parse the datetime column
-    date_col = _detect_datetime_column(df)
-    df[date_col] = pd.to_datetime(df[date_col], dayfirst=True, utc=True, errors="coerce")
-    df = df.dropna(subset=[date_col])
-    df = df.set_index(date_col)
-
-    # 2) Keep ONLY OHLC columns (case‑insensitive match) and standardise names
-    # CRITICAL: Exclude Volume column to maintain exactly 4 columns per pair
-    col_map = {}
-    for col in df.columns:
-        low = col.lower()
-        if low.startswith("open"):
-            col_map[col] = "Open"
-        elif low.startswith("high"):
-            col_map[col] = "High"
-        elif low.startswith("low"):
-            col_map[col] = "Low"
-        elif low.startswith("close"):
-            col_map[col] = "Close"
-        # Note: Volume column is intentionally excluded
-    
-    # Only keep the OHLC columns
-    df = df[list(col_map.keys())].rename(columns=col_map)
-    
-    print(f"🔍 {symbol} columns after filtering: {sorted(df.columns)}")
-
-    # 3) Resample to 5‑minute bars and forward‑fill tiny gaps
-    df = df.resample(freq, label="right", closed="right").agg({
-        "Open": "first",
-        "High": "max",
-        "Low":  "min",
-        "Close": "last",
-    }).ffill()
-
-    # 4) Prefix columns with the symbol (EURUSD_Open, …)
-    df.columns = [f"{symbol}_{c}" for c in df.columns]
-    print(f"{symbol}: {len(df)} bars loaded and resampled with columns: {sorted(df.columns)}")
-    return df
-
-def load_all_pairs(data_dir: Path, pairs: List[str] = PAIRS) -> pd.DataFrame:
-    """Load every CSV into a *wide* DataFrame indexed by timestamp."""
-    print(f" Loading {len(pairs)} currency pairs from {data_dir}...")
-    dfs = []
-    for i, pair in enumerate(pairs):
-        csv_path = data_dir / f"{pair}_Candlestick_5_M_BID_05.07.2022-05.07.2025.csv"
-        if not csv_path.exists():
-            raise FileNotFoundError(csv_path)
-        dfs.append(load_pair_csv(pair, csv_path))
-        print(f"Progress: {i+1}/{len(pairs)} pairs loaded ({(i+1)/len(pairs)*100:.1f}%)")
-    
-    print(" Merging all pairs into unified dataset...")
-    combined = pd.concat(dfs, axis=1).dropna()
-    print(f" Dataset merged: {len(combined)} synchronized bars across all pairs")
-    return combined
-
-def split_dataset(df: pd.DataFrame) -> Tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    """Return (train, validation, test) slices according to constants."""
-    print(" Splitting dataset into train/validation/test periods...")
-    train = df.loc[TRAIN_START:TRAIN_END].copy()
-    val   = df.loc[VAL_START:VAL_END].copy()
-    test  = df.loc[TEST_START:TEST_END].copy()
-    
-    print(f" Training set: {len(train)} bars ({TRAIN_START} to {TRAIN_END})")
-    print(f" Validation set: {len(val)} bars ({VAL_START} to {VAL_END})")
-    print(f" Test set: {len(test)} bars ({TEST_START} to {TEST_END})")
-    
-    return train, val, test
 
 # ─────────────────────────────────────────────────────────────────────────────
 # 2. Helper utilities

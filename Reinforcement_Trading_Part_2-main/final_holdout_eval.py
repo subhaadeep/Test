@@ -3,21 +3,14 @@ from __future__ import annotations
 from pathlib import Path
 
 import pandas as pd
-from stable_baselines3 import PPO
-from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from baselines import TrendHoldPolicyParams, evaluate_policy, make_trend_hold_policy
 from config import CFG
-from evaluate import full_report
+from env_factory import make_bracket_env
+from evaluate import scenario_rows
 from model_artifacts import load_run_info, resolve_project_path, resolve_sb3_model_path
-from train_ppo import _CaptureDoneWrapper, _slice_m1_for_decision_window, build_env, load_datasets
-
-
-def _scenario_rows(scenario: str, report_df: pd.DataFrame) -> list[dict[str, object]]:
-    return [
-        {"scenario": scenario, "metric": metric, "value": value}
-        for metric, value in report_df["value"].items()
-    ]
+from pipeline_data import load_datasets, slice_m1_for_decision_window
+from rollout import report_frame, rollout_on_split
 
 
 def _load_selected_policy(path: str | Path = "outputs/selected_policy.csv") -> TrendHoldPolicyParams | None:
@@ -39,39 +32,10 @@ def _run_rl_holdout(
     model_path: Path,
     vecnorm_path: Path,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
-    def _make() -> _CaptureDoneWrapper:
-        return _CaptureDoneWrapper(
-            build_env(
-                decision_df,
-                m1_df,
-                feature_cols,
-                randomize_start=False,
-                episode_steps=None,
-            )
-        )
-
-    raw = DummyVecEnv([_make])
-    venv = VecNormalize.load(str(vecnorm_path), raw)
-    venv.training = False
-    venv.norm_reward = False
-
-    model = PPO.load(str(model_path), env=venv)
-    obs = venv.reset()
-    done = [False]
-    while not done[0]:
-        action, _ = model.predict(obs, deterministic=True)
-        obs, _, done, _ = venv.step(action)
-
-    capture = venv.venv.envs[0]
-    equity = capture.saved_equity if capture.saved_equity is not None else pd.DataFrame()
-    trades = capture.saved_trades if capture.saved_trades is not None else pd.DataFrame()
-    report = full_report(
-        equity,
-        trades,
-        initial_equity=CFG.initial_equity,
-        periods_per_year=CFG.periods_per_year,
+    equity, trades = rollout_on_split(
+        model_path, vecnorm_path, m1_df, feature_cols, decision_df
     )
-    return equity, trades, report
+    return equity, trades, report_frame(equity, trades)
 
 
 def main(out_dir: str = "outputs/final_holdout") -> None:
@@ -97,7 +61,7 @@ def main(out_dir: str = "outputs/final_holdout") -> None:
         print(f"Using final checkpoint from run_info.json: {model_path}")
 
     m1, feature_cols, _train_feat, _val_feat, test_feat = load_datasets()
-    test_m1 = _slice_m1_for_decision_window(m1, test_feat)
+    test_m1 = slice_m1_for_decision_window(m1, test_feat)
 
     rl_eq, rl_trades, rl_report = _run_rl_holdout(
         test_feat,
@@ -109,19 +73,19 @@ def main(out_dir: str = "outputs/final_holdout") -> None:
     rl_eq.to_csv(out_path / "rl_test_equity_curve.csv")
     rl_trades.to_csv(out_path / "rl_test_trade_log.csv", index=False)
 
-    report_rows = _scenario_rows("rl_test", rl_report)
+    report_rows = scenario_rows("rl_test", rl_report)
 
     selected_policy = _load_selected_policy()
     if selected_policy is not None:
         baseline_eq, baseline_trades, baseline_report = evaluate_policy(
-            build_env(test_feat, test_m1, feature_cols, randomize_start=False, episode_steps=None).env,
+            make_bracket_env(test_feat, test_m1, feature_cols),
             make_trend_hold_policy(selected_policy),
             initial_equity=CFG.initial_equity,
             periods_per_year=CFG.periods_per_year,
         )
         baseline_eq.to_csv(out_path / "baseline_test_equity_curve.csv")
         baseline_trades.to_csv(out_path / "baseline_test_trade_log.csv", index=False)
-        report_rows.extend(_scenario_rows("baseline_test", baseline_report))
+        report_rows.extend(scenario_rows("baseline_test", baseline_report))
 
     report_df = pd.DataFrame(report_rows)
     report_df.to_csv(out_path / "holdout_report.csv", index=False)

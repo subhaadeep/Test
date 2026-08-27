@@ -6,16 +6,16 @@ from pathlib import Path
 import pandas as pd
 
 from config import CFG
-from data_loader import (
-    describe_data,
-    load_mt_ohlcv_csv,
-    make_walk_forward_folds,
-    resample_ohlcv,
-    split_train_val_test,
-)
-from features import prepare_feature_frame
+from data_loader import describe_data
+from evaluate import scenario_rows
 from leakage_checks import assert_feature_stability_when_future_appended
-from env_bracket import BracketTradingEnv
+from env_factory import make_bracket_env
+from pipeline_data import (
+    load_decision_frames,
+    slice_m1_for_decision_window,
+    split_from_cfg,
+    walk_forward_from_cfg,
+)
 from baselines import (
     ema_atr_trend_policy,
     evaluate_policy,
@@ -32,56 +32,18 @@ from visualize import (
 )
 
 
-def _slice_m1_for_decision_window(m1_df, decision_df):
-    if decision_df.empty:
-        return m1_df.iloc[0:0].copy()
-    start = decision_df.index.min()
-    end = decision_df.index.max()
-    return m1_df.loc[(m1_df.index > start) & (m1_df.index <= end)].copy()
-
-
-def _make_env(decision_df, m1_df, feature_cols):
-    return BracketTradingEnv(
-        decision_df,
-        m1_df,
-        feature_cols,
-        sl_atr_multipliers=CFG.sl_atr_multipliers,
-        tp_r_multipliers=CFG.tp_r_multipliers,
-        initial_equity=CFG.initial_equity,
-        risk_fraction=CFG.risk_fraction,
-        spread_price=CFG.spread_price,
-        slippage_price=CFG.slippage_price,
-        commission_per_trade=CFG.commission_per_trade,
-        holding_penalty=CFG.holding_penalty,
-        reward_mtm_weight=CFG.reward_mtm_weight,
-    )
-
-
-def _scenario_rows(scenario, report_df):
-    return [
-        {"scenario": scenario, "metric": metric, "value": value}
-        for metric, value in report_df["value"].items()
-    ]
-
-
 def _walk_forward_baseline(feat, m1, feature_cols, policy_fn, label):
     """Evaluate a fixed (untrained) baseline policy on every walk-forward
     validation window and return a per-fold metrics frame.  Baselines have no
     fitted parameters, so this measures regime-to-regime *stability* across the
     rolling out-of-sample windows — the same sealed test is excluded throughout.
     """
-    folds, _test = make_walk_forward_folds(
-        feat,
-        n_folds=CFG.n_walk_forward_folds,
-        test_frac=CFG.test_frac,
-        embargo_bars=CFG.split_embargo_bars,
-        anchored=CFG.walk_forward_anchored,
-    )
+    folds, _test = walk_forward_from_cfg(feat)
     rows = []
     for k, (_train_df, val_df) in enumerate(folds, start=1):
-        val_m1 = _slice_m1_for_decision_window(m1, val_df)
+        val_m1 = slice_m1_for_decision_window(m1, val_df)
         _eq, _trades, report = evaluate_policy(
-            _make_env(val_df, val_m1, feature_cols),
+            make_bracket_env(val_df, val_m1, feature_cols),
             policy_fn,
             initial_equity=CFG.initial_equity,
             periods_per_year=CFG.periods_per_year,
@@ -105,38 +67,15 @@ def main():
     out_dir = Path("outputs")
     out_dir.mkdir(exist_ok=True)
 
-    print("Loading M1 data...")
-    m1 = load_mt_ohlcv_csv(
-        CFG.csv_path,
-        time_col=CFG.time_col,
-        source_tz=CFG.source_tz,
-        timestamp_is_bar_open=CFG.timestamp_is_bar_open,
-        bar_duration=CFG.pandas_execution_tf,
-        start_date=CFG.start_date,
-        end_date=CFG.end_date,
-        max_days_for_demo=CFG.max_days_for_demo,
-    )
+    print("Loading M1 data, resampling to the decision timeframe, "
+          "building causal stationary features...")
+    m1, decision, feat, feature_cols = load_decision_frames()
     print(describe_data(m1))
-
-    print(f"Resampling to decision timeframe: {CFG.decision_timeframe}  ({CFG.pandas_tf})")
-    decision = resample_ohlcv(m1, CFG.pandas_tf)
-
-    print("Building causal stationary features...")
-    feat, feature_cols = prepare_feature_frame(
-        decision,
-        warmup_bars=CFG.warmup_bars,
-        atr_period=CFG.atr_period,
-        rsi_period=CFG.rsi_period,
-    )
+    print(f"Decision timeframe: {CFG.decision_timeframe}  ({CFG.pandas_tf})")
     print(f"Decision bars after warmup: {len(feat):,}")
     print(f"Feature count: {len(feature_cols)}")
 
-    train_feat, val_feat, test_feat = split_train_val_test(
-        feat,
-        train_frac=CFG.train_frac,
-        val_frac=CFG.val_frac,
-        embargo_bars=CFG.split_embargo_bars,
-    )
+    train_feat, val_feat, test_feat = split_from_cfg(feat)
     print(
         "Temporal split "
         f"train={len(train_feat):,}, val={len(val_feat):,}, test={len(test_feat):,} "
@@ -153,15 +92,15 @@ def main():
         print("Leakage check passed: appending future bars did not change past features.")
 
     print("Searching for a more stable trend baseline on the train/validation splits...")
-    train_m1 = _slice_m1_for_decision_window(m1, train_feat)
-    val_m1 = _slice_m1_for_decision_window(m1, val_feat)
+    train_m1 = slice_m1_for_decision_window(m1, train_feat)
+    val_m1 = slice_m1_for_decision_window(m1, val_feat)
     best_params, search_df = optimize_trend_hold_policy(
-        lambda: _make_env(train_feat, train_m1, feature_cols),
+        lambda: make_bracket_env(train_feat, train_m1, feature_cols),
         threshold_grid=CFG.baseline_threshold_grid,
         sl_idx_grid=CFG.baseline_sl_idx_grid,
         tp_idx_grid=CFG.baseline_tp_idx_grid,
         initial_equity=CFG.initial_equity,
-        val_env_factory=lambda: _make_env(val_feat, val_m1, feature_cols),
+        val_env_factory=lambda: make_bracket_env(val_feat, val_m1, feature_cols),
         periods_per_year=CFG.periods_per_year,
     )
     print(f"Selected params: {best_params}")
@@ -172,25 +111,25 @@ def main():
 
     selected_policy = make_trend_hold_policy(best_params)
     baseline_train_eq, baseline_train_trades, baseline_train_report = evaluate_policy(
-        _make_env(train_feat, train_m1, feature_cols),
+        make_bracket_env(train_feat, train_m1, feature_cols),
         ema_atr_trend_policy,
         initial_equity=CFG.initial_equity,
         periods_per_year=CFG.periods_per_year,
     )
     baseline_val_eq, baseline_val_trades, baseline_val_report = evaluate_policy(
-        _make_env(val_feat, val_m1, feature_cols),
+        make_bracket_env(val_feat, val_m1, feature_cols),
         ema_atr_trend_policy,
         initial_equity=CFG.initial_equity,
         periods_per_year=CFG.periods_per_year,
     )
     selected_train_eq, selected_train_trades, selected_train_report = evaluate_policy(
-        _make_env(train_feat, train_m1, feature_cols),
+        make_bracket_env(train_feat, train_m1, feature_cols),
         selected_policy,
         initial_equity=CFG.initial_equity,
         periods_per_year=CFG.periods_per_year,
     )
     selected_val_eq, selected_val_trades, selected_val_report = evaluate_policy(
-        _make_env(val_feat, val_m1, feature_cols),
+        make_bracket_env(val_feat, val_m1, feature_cols),
         selected_policy,
         initial_equity=CFG.initial_equity,
         periods_per_year=CFG.periods_per_year,
@@ -203,10 +142,10 @@ def main():
     selected_params_df.to_csv(out_dir / "selected_policy.csv")
 
     report_rows = []
-    report_rows.extend(_scenario_rows("baseline_train", baseline_train_report))
-    report_rows.extend(_scenario_rows("baseline_val", baseline_val_report))
-    report_rows.extend(_scenario_rows("selected_train", selected_train_report))
-    report_rows.extend(_scenario_rows("selected_val", selected_val_report))
+    report_rows.extend(scenario_rows("baseline_train", baseline_train_report))
+    report_rows.extend(scenario_rows("baseline_val", baseline_val_report))
+    report_rows.extend(scenario_rows("selected_train", selected_train_report))
+    report_rows.extend(scenario_rows("selected_val", selected_val_report))
     performance_df = pd.DataFrame(report_rows)
 
     print("\nPerformance report")

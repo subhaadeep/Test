@@ -24,11 +24,12 @@ import pandas as pd
 from backtesting import Backtest, Strategy
 from deap import base, creator, gp, tools
 
+from fx_data import ARG_NAMES, load_all_pairs
 # Import the same constants and setup from your main file
 from gp_strategy_progress import (
-    PAIRS, ARG_NAMES, INITIAL_CASH, COMMISSION_PCT, 
-    POSITION_GRID, NO_TRADE_BAND, pset, toolbox,
-    round_grid, pct_to_units, load_all_pairs, split_dataset
+    INITIAL_CASH, COMMISSION_PCT,
+    POSITION_GRID, NO_TRADE_BAND, toolbox,
+    round_grid, pct_to_units
 )
 
 # Override the initial cash amount
