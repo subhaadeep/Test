@@ -15,6 +15,8 @@ import pandas as pd
 import vectorbt as vbt                          # pip install vectorbt
 from deap import base, creator, gp, tools
 
+from fx_data import ARG_NAMES, PAIRS, load_all_pairs, split_dataset
+
 # ─────────────────────────────────────────────
 # 0. Globals & constants
 # ─────────────────────────────────────────────
@@ -22,13 +24,7 @@ RNG_SEED = 42
 random.seed(RNG_SEED)
 np.random.seed(RNG_SEED)
 
-PAIRS      = ["EURUSD", "GBPUSD", "AUDUSD", "USDJPY"]
-ARG_NAMES  = [f"{p}_{f}" for p in PAIRS for f in ("Open", "High", "Low", "Close")]
 DATA_DIR   = Path(".")
-
-TRAIN_START, TRAIN_END = "2022-07-05 00:00:00", "2024-01-01 23:55:00"
-VAL_START,   VAL_END   = "2024-01-02 00:00:00", "2024-07-04 23:55:00"
-TEST_START,  TEST_END  = "2024-07-05 00:00:00", "2025-07-05 23:55:00"
 
 POP_SIZE, N_GEN = 1000, 15          # adjust for your CPU
 P_CX,   P_MUT   = 0.90, 0.15
@@ -41,51 +37,6 @@ POSITION_GRID  = 5_000           # kept only for reference (unused in vbt)
 
 # progress counters
 _eval_count, _gen_start_time = 0, None
-
-# ─────────────────────────────────────────────
-# 1. Data utilities
-# ─────────────────────────────────────────────
-def _detect_datetime_column(df: pd.DataFrame) -> str:
-    for c in df.columns:
-        if c.lower().replace(" ", "") in {"date", "datetime", "time", "timestamp", "gmttime"}:
-            return c
-    raise ValueError("Could not find a datetime column")
-
-def load_pair_csv(symbol: str, path: Path, freq="5min") -> pd.DataFrame:
-    df = pd.read_csv(path)
-    tscol = _detect_datetime_column(df)
-    df[tscol] = pd.to_datetime(df[tscol], dayfirst=True, utc=True, errors="coerce")
-    df = df.dropna(subset=[tscol]).set_index(tscol)
-
-    # standardise OHLC names & keep only them
-    mapper = {}
-    for c in df.columns:
-        l = c.lower()
-        if   l.startswith("open"):   mapper[c] = "Open"
-        elif l.startswith("high"):   mapper[c] = "High"
-        elif l.startswith("low"):    mapper[c] = "Low"
-        elif l.startswith("close"):  mapper[c] = "Close"
-    df = df[list(mapper)].rename(columns=mapper)
-
-    df = df.resample(freq, label="right", closed="right").agg(
-        {"Open":"first","High":"max","Low":"min","Close":"last"}
-    ).ffill()
-
-    df.columns = [f"{symbol}_{c}" for c in df.columns]
-    return df
-
-def load_all_pairs(folder: Path, pairs=PAIRS):
-    dfs=[]
-    for pair in pairs:
-        csv = folder / f"{pair}_Candlestick_5_M_BID_05.07.2022-05.07.2025.csv"
-        if not csv.exists(): raise FileNotFoundError(csv)
-        dfs.append(load_pair_csv(pair, csv))
-    return pd.concat(dfs, axis=1).dropna()
-
-def split_dataset(df: pd.DataFrame):
-    return (df.loc[TRAIN_START:TRAIN_END],
-            df.loc[VAL_START:VAL_END],
-            df.loc[TEST_START:TEST_END])
 
 # ─────────────────────────────────────────────
 # 2. DEAP GP primitives
@@ -270,8 +221,8 @@ def backtest_slice(individual, df_slice, label):
 # ─────────────────────────────────────────────
 def main():
     print(" Loading data...")
-    df_all = load_all_pairs(DATA_DIR)
-    train, val, test = split_dataset(df_all)
+    df_all = load_all_pairs(DATA_DIR, verbose=False)
+    train, val, test = split_dataset(df_all, verbose=False)
 
     print(" Running evolution (vectorbt engine)…")
     hof = run_evolution(train)

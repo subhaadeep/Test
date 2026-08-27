@@ -7,24 +7,22 @@ from copy import deepcopy
 from functools import partial
 from pathlib import Path
 
-import gymnasium as gym
 import pandas as pd
 from stable_baselines3.common.callbacks import BaseCallback, CallbackList, EvalCallback
-from stable_baselines3.common.monitor import Monitor
 from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
 
 from config import CFG
-from data_loader import (
-    load_mt_ohlcv_csv,
-    make_sliding_folds,
-    make_walk_forward_folds,
-    resample_ohlcv,
-    split_train_val_test,
-)
+from data_loader import make_sliding_folds
 from evaluate import drawdown
-from features import prepare_feature_frame
-from env_bracket import BracketTradingEnv
+from env_factory import build_env, make_capture_env_fn
 from model_artifacts import load_run_info
+from pipeline_data import (
+    load_datasets,
+    load_decision_features,
+    load_folds,
+    slice_m1_for_decision_window,
+)
+from rollout import metrics_on_split, report_frame, report_on_split, rollout_on_split
 
 
 # ── Pickle-safe factory for SubprocVecEnv ────────────────────────────────────
@@ -34,88 +32,6 @@ def _spawn_train_env(decision_df, m1_df, feature_cols, episode_steps):
     return build_env(decision_df, m1_df, feature_cols,
                      randomize_start=True, episode_steps=episode_steps)
 
-
-def _slice_m1_for_decision_window(m1_df, decision_df):
-    if decision_df.empty:
-        return m1_df.iloc[0:0].copy()
-    start = decision_df.index.min()
-    end = decision_df.index.max()
-    return m1_df.loc[(m1_df.index > start) & (m1_df.index <= end)].copy()
-
-
-def _load_decision_features():
-    """Load M1, resample to the decision timeframe, build the causal feature
-    frame.  Shared by load_datasets() (single split) and load_folds() (walk-
-    forward) so both modes see byte-identical bars and features."""
-    m1 = load_mt_ohlcv_csv(
-        CFG.csv_path,
-        time_col=CFG.time_col,
-        source_tz=CFG.source_tz,
-        timestamp_is_bar_open=CFG.timestamp_is_bar_open,
-        bar_duration=CFG.pandas_execution_tf,
-        start_date=CFG.start_date,
-        end_date=CFG.end_date,
-        max_days_for_demo=CFG.max_days_for_demo,
-    )
-    decision = resample_ohlcv(m1, CFG.pandas_tf)
-    feat, feature_cols = prepare_feature_frame(
-        decision,
-        warmup_bars=CFG.warmup_bars,
-        atr_period=CFG.atr_period,
-        rsi_period=CFG.rsi_period,
-    )
-    return m1, feat, feature_cols
-
-
-def load_datasets():
-    """Single chronological train/val/test split (legacy mode)."""
-    m1, feat, feature_cols = _load_decision_features()
-    train_feat, val_feat, test_feat = split_train_val_test(
-        feat,
-        train_frac=CFG.train_frac,
-        val_frac=CFG.val_frac,
-        embargo_bars=CFG.split_embargo_bars,
-    )
-    return m1, feature_cols, train_feat, val_feat, test_feat
-
-
-def load_folds():
-    """Walk-forward variant of load_datasets().
-
-    Returns (m1, feature_cols, folds, test_feat) where ``folds`` is a list of
-    ``(train_df, val_df)`` tuples whose validation windows roll forward in time,
-    and ``test_feat`` is the sealed final-test segment (identical to the
-    single-split test because CFG.test_frac == 1 - train_frac - val_frac)."""
-    m1, feat, feature_cols = _load_decision_features()
-    folds, test_feat = make_walk_forward_folds(
-        feat,
-        n_folds=CFG.n_walk_forward_folds,
-        test_frac=CFG.test_frac,
-        embargo_bars=CFG.split_embargo_bars,
-        anchored=CFG.walk_forward_anchored,
-    )
-    return m1, feature_cols, folds, test_feat
-
-
-def build_env(decision_df, m1_df, feature_cols, randomize_start: bool = False,
-              episode_steps: int | None = None):
-    env = BracketTradingEnv(
-        decision_df,
-        m1_df,
-        feature_cols,
-        sl_atr_multipliers=CFG.sl_atr_multipliers,
-        tp_r_multipliers=CFG.tp_r_multipliers,
-        initial_equity=CFG.initial_equity,
-        risk_fraction=CFG.risk_fraction,
-        spread_price=CFG.spread_price,
-        slippage_price=CFG.slippage_price,
-        commission_per_trade=CFG.commission_per_trade,
-        holding_penalty=CFG.holding_penalty,
-        reward_mtm_weight=CFG.reward_mtm_weight,
-        randomize_start=randomize_start,
-        max_episode_steps=episode_steps,
-    )
-    return Monitor(env)
 
 
 class _SyncVecNormCallback(BaseCallback):
@@ -200,7 +116,7 @@ class _ConsistencyEvalCallback(BaseCallback):
         """Run one deterministic episode.
 
         Returns (cumulative_reward, max_drawdown_pct, n_trades).  The equity
-        curve is recovered from the _CaptureDoneWrapper that wraps the eval env,
+        curve is recovered from the CaptureDoneWrapper that wraps the eval env,
         because SB3's evaluate_policy only returns the scalar episode reward.
         """
         from stable_baselines3.common.evaluation import evaluate_policy
@@ -212,7 +128,7 @@ class _ConsistencyEvalCallback(BaseCallback):
         )
         reward = float(rewards[0])
 
-        # venv = VecNormalize → .venv = DummyVecEnv → .envs[0] = _CaptureDoneWrapper.
+        # venv = VecNormalize → .venv = DummyVecEnv → .envs[0] = CaptureDoneWrapper.
         # saved_equity/saved_trades were stashed before DummyVecEnv's auto-reset.
         capture = venv.venv.envs[0]
         eq = capture.saved_equity
@@ -347,8 +263,8 @@ def train(
         m1, feature_cols, train_feat, val_feat, test_feat = load_datasets()
     else:
         m1, feature_cols, train_feat, val_feat, test_feat = datasets
-    train_m1 = _slice_m1_for_decision_window(m1, train_feat)
-    val_m1   = _slice_m1_for_decision_window(m1, val_feat)
+    train_m1 = slice_m1_for_decision_window(m1, train_feat)
+    val_m1   = slice_m1_for_decision_window(m1, val_feat)
 
     # ── Training environments ─────────────────────────────────────────────────
     if n_envs > 1:
@@ -372,13 +288,9 @@ def train(
     train_env = VecNormalize(train_env_raw, norm_obs=True, norm_reward=True, clip_obs=10.0)
 
     # ── Eval environments (deterministic, no reward norm) ─────────────────────
-    # _CaptureDoneWrapper stashes the equity curve before DummyVecEnv's auto-reset
+    # CaptureDoneWrapper stashes the equity curve before DummyVecEnv's auto-reset
     # wipes it, so the consistency callback can read each episode's max drawdown.
-    val_env_raw = DummyVecEnv([
-        lambda: _CaptureDoneWrapper(
-            build_env(val_feat, val_m1, feature_cols,
-                      randomize_start=False, episode_steps=None))
-    ])
+    val_env_raw = DummyVecEnv([make_capture_env_fn(val_feat, val_m1, feature_cols)])
     val_env = VecNormalize(val_env_raw, norm_obs=True, norm_reward=False,
                            clip_obs=10.0, training=False)
 
@@ -387,11 +299,9 @@ def train(
     # train/val comparison as fair as possible — same era, different side of
     # the split boundary.  Its size matches val so rewards are on the same scale.
     train_eval_feat = train_feat.iloc[-len(val_feat):]
-    train_eval_m1   = _slice_m1_for_decision_window(m1, train_eval_feat)
+    train_eval_m1   = slice_m1_for_decision_window(m1, train_eval_feat)
     train_eval_env_raw = DummyVecEnv([
-        lambda: _CaptureDoneWrapper(
-            build_env(train_eval_feat, train_eval_m1, feature_cols,
-                      randomize_start=False, episode_steps=None))
+        make_capture_env_fn(train_eval_feat, train_eval_m1, feature_cols)
     ])
     train_eval_env = VecNormalize(train_eval_env_raw, norm_obs=True, norm_reward=False,
                                   clip_obs=10.0, training=False)
@@ -533,32 +443,6 @@ def train(
     return model, train_env
 
 
-class _CaptureDoneWrapper(gym.Wrapper):
-    """Saves equity_curve and trade_log the instant the episode ends.
-
-    DummyVecEnv calls env.reset() automatically when step() returns done=True,
-    which wipes BracketTradingEnv.trades before we can read it.  This wrapper
-    sits between DummyVecEnv and Monitor, intercepts the done signal inside
-    step(), and stashes the results before the auto-reset fires.
-    """
-
-    def __init__(self, env):
-        super().__init__(env)
-        self.saved_equity: pd.DataFrame | None = None
-        self.saved_trades: pd.DataFrame | None = None
-
-    def step(self, action):
-        obs, reward, terminated, truncated, info = self.env.step(action)
-        if terminated or truncated:
-            # Dig down to BracketTradingEnv to capture data before reset.
-            inner = self.env
-            while hasattr(inner, "env"):
-                inner = inner.env
-            self.saved_equity = inner.equity_curve()
-            self.saved_trades = inner.trade_log()
-        return obs, reward, terminated, truncated, info
-
-
 def _post_training_eval(
     model,
     vecnorm_path: str,
@@ -577,31 +461,7 @@ def _post_training_eval(
     for name, decision_df in splits.items():
         if decision_df is None or decision_df.empty:
             continue
-        m1_sl = _slice_m1_for_decision_window(m1, decision_df)
-
-        # _CaptureDoneWrapper must sit OUTSIDE Monitor so DummyVecEnv's
-        # auto-reset (env.reset()) fires on the wrapper, not on the raw env.
-        # Stack: DummyVecEnv → _CaptureDoneWrapper → Monitor → BracketTradingEnv
-        def _make(d=decision_df, m=m1_sl):
-            return _CaptureDoneWrapper(
-                build_env(d, m, feature_cols, randomize_start=False, episode_steps=None)
-            )
-
-        raw  = DummyVecEnv([_make])
-        venv = VecNormalize.load(vecnorm_path, raw)
-        venv.training    = False
-        venv.norm_reward = False
-
-        obs  = venv.reset()
-        done = [False]
-        while not done[0]:
-            action, _ = model.predict(obs, deterministic=True)
-            obs, _, done, _ = venv.step(action)
-
-        # Read from the wrapper (captured before DummyVecEnv reset fired).
-        capture: _CaptureDoneWrapper = venv.venv.envs[0]
-        eq     = capture.saved_equity if capture.saved_equity is not None else pd.DataFrame()
-        trades = capture.saved_trades if capture.saved_trades is not None else pd.DataFrame()
+        eq, trades = rollout_on_split(model, vecnorm_path, m1, feature_cols, decision_df)
 
         equities[name] = eq
 
@@ -620,51 +480,6 @@ def _post_training_eval(
     save_html(fig, out_path)
     print(f"\nEquity chart → {out_path}")
     return out_path
-
-
-def _rollout_on_split(model, vecnorm_path, m1, feature_cols, decision_df):
-    """Deterministic rollout of a model over one decision split.
-
-    Returns (equity_df, trades_df, report_dict).  VecNormalize stats are loaded
-    from disk and frozen (training=False, norm_reward=False) so evaluation never
-    updates them."""
-    from evaluate import full_report
-
-    m1_sl = _slice_m1_for_decision_window(m1, decision_df)
-
-    def _make():
-        return _CaptureDoneWrapper(
-            build_env(decision_df, m1_sl, feature_cols,
-                      randomize_start=False, episode_steps=None)
-        )
-
-    raw = DummyVecEnv([_make])
-    if vecnorm_path is not None and Path(vecnorm_path).exists():
-        venv = VecNormalize.load(str(vecnorm_path), raw)
-        venv.training = False
-        venv.norm_reward = False
-    else:
-        venv = raw
-
-    obs = venv.reset()
-    done = [False]
-    while not done[0]:
-        action, _ = model.predict(obs, deterministic=True)
-        obs, _, done, _ = venv.step(action)
-
-    capture = venv.venv.envs[0] if hasattr(venv, "venv") else venv.envs[0]
-    eq = capture.saved_equity if capture.saved_equity is not None else pd.DataFrame()
-    trades = capture.saved_trades if capture.saved_trades is not None else pd.DataFrame()
-    rep = full_report(eq, trades, initial_equity=CFG.initial_equity,
-                      periods_per_year=CFG.periods_per_year)
-    return eq, trades, rep["value"].to_dict()
-
-
-def evaluate_on_split(model, vecnorm_path, m1, feature_cols, decision_df) -> dict:
-    """full_report() metrics dict for a deterministic rollout over one split.
-    Thin wrapper over _rollout_on_split(); shared with training_diagnostics.py."""
-    _eq, _trades, rep = _rollout_on_split(model, vecnorm_path, m1, feature_cols, decision_df)
-    return rep
 
 
 def _passes_consistency_gate(
@@ -854,7 +669,7 @@ def train_walk_forward(
             vecnorm_path = Path(fold_dir) / "best_model" / "best_model_vecnorm.pkl"
         else:
             vecnorm_path = Path(fold_dir) / Path(run_info["vecnorm_path"]).name
-        rep = evaluate_on_split(model, vecnorm_path, m1, feature_cols, va)
+        rep = metrics_on_split(model, vecnorm_path, m1, feature_cols, va)
         summary_rows.append({
             "fold": k,
             "train_bars": len(tr),
@@ -953,9 +768,7 @@ def train_sliding_walk_forward(
     Per-fold timesteps are fixed because every train window is the same calendar
     length, so equal timesteps already means equal passes over the data.
     """
-    from evaluate import full_report
-
-    m1, feat, feature_cols = _load_decision_features()
+    m1, feat, feature_cols = load_decision_features()
     folds = make_sliding_folds(
         feat,
         train_years=CFG.sliding_train_years,
@@ -1009,8 +822,8 @@ def train_sliding_walk_forward(
         # Evaluate the deployable (best) checkpoint on val (reference) and on the
         # untouched TEST window (the honest out-of-sample result).
         model, vp = _load_fold_model(fold_dir)
-        val_rep = evaluate_on_split(model, vp, m1, feature_cols, va)
-        test_eq, test_trades, test_rep = _rollout_on_split(model, vp, m1, feature_cols, te)
+        val_rep = metrics_on_split(model, vp, m1, feature_cols, va)
+        test_eq, test_trades, test_rep = report_on_split(model, vp, m1, feature_cols, te)
         test_equities.append(test_eq)
         if test_trades is not None and not test_trades.empty:
             test_trade_logs.append(test_trades)
@@ -1054,8 +867,7 @@ def train_sliding_walk_forward(
     stitched_df.to_csv(stitched_path)
 
     all_trades = pd.concat(test_trade_logs, ignore_index=True) if test_trade_logs else pd.DataFrame()
-    oos = full_report(stitched_df, all_trades, initial_equity=CFG.initial_equity,
-                      periods_per_year=CFG.periods_per_year)["value"].to_dict()
+    oos = report_frame(stitched_df, all_trades)["value"].to_dict()
 
     print("\n" + "=" * 72)
     print("  SLIDING WALK-FORWARD — PER-FOLD TEST (true out-of-sample)")

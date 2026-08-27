@@ -82,6 +82,14 @@ def summarize_trades(trades: pd.DataFrame) -> dict:
     }
 
 
+def scenario_rows(scenario: str, report_df: pd.DataFrame) -> list[dict[str, object]]:
+    """Flatten a full_report() frame into long-format rows tagged by scenario."""
+    return [
+        {"scenario": scenario, "metric": metric, "value": value}
+        for metric, value in report_df["value"].items()
+    ]
+
+
 def full_report(equity_df: pd.DataFrame, trades: pd.DataFrame,
                 initial_equity: float = 10_000.0,
                 periods_per_year: int = 252 * 24 * 12) -> pd.DataFrame:

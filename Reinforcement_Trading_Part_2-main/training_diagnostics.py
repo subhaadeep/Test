@@ -14,13 +14,14 @@ Requires: scipy  (pip install scipy)
 """
 from __future__ import annotations
 
-from copy import deepcopy
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 from model_artifacts import load_run_info, resolve_project_path, resolve_sb3_model_path
+from pipeline_data import load_decision_features, split_from_cfg
+from rollout import metrics_on_split
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -84,46 +85,6 @@ _METRICS_OF_INTEREST = [
     "max_drawdown_pct", "profit_factor", "win_rate_pct",
     "avg_r", "n_trades",
 ]
-
-
-def _run_split(model, decision_df, m1_df, feature_cols, vecnorm_path):
-    """Evaluate a loaded PPO model on one split and return the report dict."""
-    from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize
-    from train_ppo import _CaptureDoneWrapper, build_env
-    from evaluate import full_report
-    from config import CFG
-
-    def _env_fn():
-        return _CaptureDoneWrapper(
-            build_env(
-                decision_df,
-                m1_df,
-                feature_cols,
-                randomize_start=False,
-                episode_steps=None,
-            )
-        )
-
-    raw = DummyVecEnv([_env_fn])
-    if vecnorm_path and vecnorm_path.exists():
-        venv = VecNormalize.load(str(vecnorm_path), raw)
-        venv.training = False
-        venv.norm_reward = False
-    else:
-        venv = raw
-
-    obs = venv.reset()
-    done = [False]
-    while not done[0]:
-        action, _ = model.predict(obs, deterministic=True)
-        obs, _, done, _ = venv.step(action)
-
-    capture = venv.venv.envs[0] if hasattr(venv, "venv") else venv.envs[0]
-    eq = capture.saved_equity if capture.saved_equity is not None else pd.DataFrame()
-    trades = capture.saved_trades if capture.saved_trades is not None else pd.DataFrame()
-    rep = full_report(eq, trades, initial_equity=CFG.initial_equity,
-                      periods_per_year=CFG.periods_per_year)
-    return rep["value"].to_dict()
 
 
 def _print_overfitting(results: dict[str, dict]) -> None:
@@ -287,9 +248,6 @@ def _feature_collinearity_flags(feat: pd.DataFrame, feature_cols: list[str],
 # ─────────────────────────────────────────────────────────────────────────────
 
 def run_diagnostics(models_dir: str = "models", reveal_test: bool = False) -> None:
-    from config import CFG
-    from data_loader import load_mt_ohlcv_csv, resample_ohlcv, split_train_val_test
-    from features import prepare_feature_frame
 
     models_path = Path(models_dir)
     eval_log_dir = models_path / "eval_logs"
@@ -313,23 +271,8 @@ def run_diagnostics(models_dir: str = "models", reveal_test: bool = False) -> No
     print("\n[2] FEATURE QUALITY")
     print("-" * 50)
     print("  Loading data …")
-    m1 = load_mt_ohlcv_csv(
-        CFG.csv_path, time_col=CFG.time_col, source_tz=CFG.source_tz,
-        timestamp_is_bar_open=CFG.timestamp_is_bar_open,
-        bar_duration=CFG.pandas_execution_tf,
-        start_date=CFG.start_date, end_date=CFG.end_date,
-        max_days_for_demo=CFG.max_days_for_demo,
-    )
-    from data_loader import resample_ohlcv
-    decision = resample_ohlcv(m1, CFG.pandas_tf)
-    feat, feature_cols = prepare_feature_frame(
-        decision, warmup_bars=CFG.warmup_bars,
-        atr_period=CFG.atr_period, rsi_period=CFG.rsi_period,
-    )
-    train_feat, val_feat, test_feat = split_train_val_test(
-        feat, train_frac=CFG.train_frac, val_frac=CFG.val_frac,
-        embargo_bars=CFG.split_embargo_bars,
-    )
+    m1, feat, feature_cols = load_decision_features()
+    train_feat, val_feat, test_feat = split_from_cfg(feat)
     print(f"  Total bars (post-warmup): {len(feat):,}")
     print(f"  Train: {len(train_feat):,}  Val: {len(val_feat):,}  Test: {len(test_feat):,}")
     print(f"  Feature count: {len(feature_cols)}")
@@ -395,9 +338,6 @@ def run_diagnostics(models_dir: str = "models", reveal_test: bool = False) -> No
 
         model = PPO.load(str(model_path))
 
-        def _m1_slice(df):
-            return m1.loc[(m1.index > df.index.min()) & (m1.index <= df.index.max())]
-
         split_frames = [("train", train_feat), ("val", val_feat)]
         if reveal_test:
             split_frames.append(("test", test_feat))
@@ -407,8 +347,8 @@ def run_diagnostics(models_dir: str = "models", reveal_test: bool = False) -> No
         results = {}
         for name, df in split_frames:
             print(f"  Evaluating on {name} split …")
-            results[name] = _run_split(
-                model, df, _m1_slice(df), feature_cols, vecnorm_path
+            results[name] = metrics_on_split(
+                model, vecnorm_path, m1, feature_cols, df
             )
 
         print()
