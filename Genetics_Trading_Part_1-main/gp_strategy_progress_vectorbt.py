@@ -5,9 +5,9 @@ Genetic-Programming FX Strategy — vectorbt edition
 * Single-process: fast enough that multiprocessing is unnecessary.
 """
 
-import math, operator, random, time, os
+import math, operator, random, time, os, traceback
 from pathlib import Path
-from typing import Tuple, List
+from typing import Dict, Tuple, List
 
 import dill
 import numpy as np
@@ -152,6 +152,25 @@ def _simulate(price: pd.Series, weights: pd.Series):
         freq="5min"
     )
 
+_MAX_LOGGED_EVAL_ERRORS = 10
+_eval_error_counts: Dict[str, int] = {}
+
+def _report_evaluation_error(exc: Exception) -> None:
+    """Log a fitness-evaluation failure without flooding the console."""
+    key = type(exc).__name__
+    count = _eval_error_counts.get(key, 0) + 1
+    _eval_error_counts[key] = count
+
+    if count <= _MAX_LOGGED_EVAL_ERRORS:
+        print(f"Evaluation failed ({key}: {exc}) — penalising individual")
+        traceback.print_exc()
+    elif count % 1000 == 0:
+        print(f"Evaluation failures so far — {key}: {count}")
+
+def evaluation_error_summary() -> Dict[str, int]:
+    """Failure counts per exception type across all fitness evaluations."""
+    return dict(_eval_error_counts)
+
 def evaluate_individual(ind: creator.Individual,
                         df_slice: pd.DataFrame) -> Tuple[float]:
     global _eval_count
@@ -183,7 +202,9 @@ def evaluate_individual(ind: creator.Individual,
         return (math.exp(-total_ret),)
 
     except Exception as e:
-        print("Evaluation error:", e)         #  remove the env-var check
+        # Penalise the individual, but surface the failure with a traceback so
+        # a systematic bug is not mistaken for a population without an edge.
+        _report_evaluation_error(e)
         return (1e6,)
 
 # wrapper so toolbox.evaluate has fixed signature
@@ -288,6 +309,10 @@ def main():
     with open("best_individual.dill","wb") as f:
         dill.dump(best, f)
     print(" Saved best individual → best_individual.dill")
+
+    errors = evaluation_error_summary()
+    if errors:
+        print(f" Failed evaluations: {sum(errors.values()):,} (penalised) — {errors}")
 
 if __name__ == "__main__":
     main()

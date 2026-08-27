@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 from typing import Optional
 
@@ -71,13 +72,28 @@ def load_mt_ohlcv_csv(
         # More flexible fallback.
         ts = pd.to_datetime(df[time_col].astype(str).str.strip(), errors="coerce")
 
+    n_unparsed = int(ts.isna().sum())
+    if n_unparsed:
+        warnings.warn(
+            f"Dropping {n_unparsed}/{len(ts)} rows of {path.name} whose timestamp "
+            f"in column '{time_col}' could not be parsed.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
+
     df = df.loc[~ts.isna()].copy()
     ts = ts.loc[~ts.isna()]
 
     # Localize broker/server time. DST ambiguity can happen; fall back safely.
     try:
         idx = ts.dt.tz_localize(source_tz, ambiguous="infer", nonexistent="shift_forward")
-    except Exception:
+    except Exception as exc:
+        warnings.warn(
+            f"Could not infer DST for ambiguous timestamps in {source_tz} ({exc}); "
+            "falling back to ambiguous=True, which treats them as DST times.",
+            RuntimeWarning,
+            stacklevel=2,
+        )
         idx = ts.dt.tz_localize(source_tz, ambiguous=True, nonexistent="shift_forward")
 
     idx = pd.DatetimeIndex(idx, name="Time")

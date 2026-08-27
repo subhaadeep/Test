@@ -1,3 +1,5 @@
+import logging
+
 import feedparser
 import requests
 from bs4 import BeautifulSoup
@@ -15,38 +17,50 @@ finbert_tokenizer = AutoTokenizer.from_pretrained("yiyanghkust/finbert-tone")
 
 labels = ['Positive', 'Negative', 'Neutral']
 
+logger = logging.getLogger(__name__)
+
 def fetch_news(query, num_articles=10):
     rss_url = f"https://news.google.com/rss/search?q={quote(query)}"
     feed = feedparser.parse(rss_url)
+
+    if getattr(feed, "bozo", 0):
+        raise RuntimeError(
+            f"Could not parse the news feed for {query!r}: {feed.bozo_exception}"
+        )
+
     news_items = feed.entries[:num_articles]
 
     articles = []
     for item in news_items:
-        title = item.title
         link = item.link
-        published = item.published
         content = fetch_article_content(link)
-        
+
         articles.append({
-            "title": title,
+            "title": item.title,
             "link": link,
-            "published": published,
+            "published": getattr(item, "published", None),
             "content": content
         })
 
     return articles
 
 def fetch_article_content(url):
+    """Return the article body, or None when it could not be retrieved.
+
+    None means "no content": analysing a placeholder string would report a
+    sentiment for an article that was never actually read.
+    """
     try:
         response = requests.get(url, timeout=10)
         response.raise_for_status()
-        soup = BeautifulSoup(response.text, 'html.parser')
-
-        paragraphs = soup.find_all('p')
-        content = ' '.join([p.get_text() for p in paragraphs])
-        return content.strip()
     except requests.RequestException:
-        return "Content not retrieved."
+        logger.warning("Could not retrieve article content from %s", url, exc_info=True)
+        return None
+
+    soup = BeautifulSoup(response.text, 'html.parser')
+    paragraphs = soup.find_all('p')
+    content = ' '.join([p.get_text() for p in paragraphs])
+    return content.strip() or None
 
 def analyze_sentiment(text):
 
@@ -101,6 +115,12 @@ def summarize_sentiments(articles):
     total = len(articles)
     print("\n--- Market Sentiment Summary ---")
     print(f"Total articles analyzed: {total}")
+    if total == 0:
+        print("No articles fetched, so no sentiment could be summarised.")
+        return
+    missing_content = sum(1 for a in articles if not a['content'])
+    if missing_content:
+        print(f"Articles whose body could not be retrieved: {missing_content}")
     for sentiment, count in summary.items():
         percent = (count / total) * 100
         print(f"{sentiment}: {count} ({percent:.2f}%)")
@@ -134,4 +154,5 @@ def main():
     summarize_sentiments(all_articles)
 
 if __name__ == "__main__":
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(name)s: %(message)s")
     main()

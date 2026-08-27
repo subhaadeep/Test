@@ -1,3 +1,5 @@
+import warnings
+
 import pandas as pd
 import pandas_ta as ta
 
@@ -23,9 +25,19 @@ def load_and_preprocess_data(csv_path: str):
     df = df.set_index("Time (EET)")
     df.sort_index(inplace=True)
 
-    # Ensure numeric
+    # Ensure numeric. Coercion turns unparseable prices into NaN, which the
+    # dropna() below would remove silently, so report it.
     for col in ["Open", "High", "Low", "Close", "Volume"]:
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+        coerced = pd.to_numeric(df[col], errors="coerce")
+        n_bad = int(coerced.isna().sum() - df[col].isna().sum())
+        if n_bad > 0:
+            warnings.warn(
+                f"{n_bad}/{len(df)} values in column '{col}' of {csv_path} are not "
+                "numeric; those rows will be dropped.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+        df[col] = coerced
 
     # ---- Technicals ----
     # RSI and ATR (already scale-invariant-ish)

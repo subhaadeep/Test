@@ -1,4 +1,6 @@
 import os
+import traceback
+
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -152,6 +154,7 @@ def main():
         key=lambda x: os.path.getmtime(os.path.join(ckpt_dir, x))
     )
 
+    n_failed = 0
     for ck in ckpts:
         ck_path = os.path.join(ckpt_dir, ck)
         try:
@@ -162,7 +165,17 @@ def main():
                 best_equity = final_eq
                 best_path = ck_path
         except Exception as e:
+            n_failed += 1
             print(f"[Skip] Could not evaluate checkpoint {ck}: {e}")
+            traceback.print_exc()
+
+    if ckpts and n_failed == len(ckpts):
+        raise RuntimeError(
+            f"None of the {len(ckpts)} checkpoints in {ckpt_dir} could be evaluated; "
+            "see the tracebacks above."
+        )
+    if n_failed:
+        print(f"[Warn] {n_failed}/{len(ckpts)} checkpoints could not be evaluated.")
 
     # Decide best model
     if best_path is None or final_equity_test_last >= best_equity:
