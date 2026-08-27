@@ -9,9 +9,13 @@ This module provides tools to:
 5. Create production-ready trading bots
 """
 
+import hashlib
+import hmac
 import math
 import operator
+import os
 import pickle
+import sys
 import warnings
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
@@ -40,6 +44,56 @@ warnings.filterwarnings('ignore')
 # 1. Model Loading and Management
 # ─────────────────────────────────────────────────────────────────────────────
 
+# dill/pickle payloads execute arbitrary code while being deserialized, so model
+# files are only read from a trusted directory and are checksum-verified.
+TRUSTED_MODEL_DIR = Path(os.environ.get("GP_MODEL_DIR", Path(__file__).resolve().parent)).resolve()
+MODEL_CHECKSUM_ENV = "GP_MODEL_SHA256"
+
+
+def resolve_trusted_model_path(model_path: str) -> Path:
+    """Resolve model_path inside TRUSTED_MODEL_DIR, rejecting traversal/symlink escapes."""
+    candidate = (TRUSTED_MODEL_DIR / model_path).resolve() if not Path(model_path).is_absolute() \
+        else Path(model_path).resolve()
+    if TRUSTED_MODEL_DIR != candidate.parent and TRUSTED_MODEL_DIR not in candidate.parents:
+        raise ValueError(
+            f"Refusing to load model outside trusted directory {TRUSTED_MODEL_DIR}: {candidate}"
+        )
+    if not candidate.is_file():
+        raise FileNotFoundError(str(candidate))
+    return candidate
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def verify_model_checksum(path: Path) -> None:
+    """Verify the model against a sidecar .sha256 file or the GP_MODEL_SHA256 env var."""
+    expected = os.environ.get(MODEL_CHECKSUM_ENV)
+    sidecar = path.with_suffix(path.suffix + ".sha256")
+    if expected is None and sidecar.is_file():
+        expected = sidecar.read_text().split()[0]
+
+    if expected is None:
+        print(
+            f"WARNING: no checksum available for {path.name}; loading a dill model executes "
+            f"arbitrary code. Set {MODEL_CHECKSUM_ENV} or add {sidecar.name} to pin the "
+            "trusted model.",
+            file=sys.stderr,
+        )
+        return
+
+    actual = _sha256(path)
+    if not hmac.compare_digest(actual, expected.strip().lower()):
+        raise ValueError(
+            f"Checksum mismatch for {path}: expected {expected.strip()}, got {actual}"
+        )
+
+
 class GPModelManager:
     """Manages loading, saving, and using GP models for trading."""
     
@@ -53,7 +107,9 @@ class GPModelManager:
         """Load the trained GP model from disk."""
         try:
             print(f"Loading GP model from {self.model_path}...")
-            with open(self.model_path, "rb") as f:
+            path = resolve_trusted_model_path(self.model_path)
+            verify_model_checksum(path)
+            with open(path, "rb") as f:
                 self.model = dill.load(f)
             
             # Compile the model into a callable function
